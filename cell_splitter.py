@@ -140,6 +140,46 @@ def analyze_near_far_area(
       "scores": scores,
   }
 
+def compute_cumulative_area_curve(
+    distances: np.ndarray,
+    face_areas: np.ndarray,
+    step: float = 0.2,
+    max_dist: float | None = None,
+) -> np.ndarray:
+  """Computes cumulative outer surface area in fixed distance increments (e.g., 0.2 um)
+    along with its first and second derivatives with respect to distance.
+
+    Returns a 2D array with columns:
+        [distance_um, cumulative_area_um2, first_derivative, second_derivative]
+    """
+  finite_mask = np.isfinite(distances)
+  dists = np.asarray(distances[finite_mask], dtype=float)
+  areas = np.asarray(face_areas[finite_mask], dtype=float)
+
+  if len(dists) == 0:
+    return np.empty((0, 4), dtype=float)
+
+  # Build uniform distance grid in increments of `step` (0.0, 0.2, 0.4, ...)
+  upper = float(np.max(dists)) if max_dist is None else float(max_dist)
+  n_steps = int(np.ceil(upper / step))
+  grid = np.round(np.arange(n_steps + 1) * step, 10)
+
+  # Sort faces by distance once and look up cumulative area at each grid threshold
+  order = np.argsort(dists)
+  sorted_dists = dists[order]
+  cum_areas_sorted = np.cumsum(areas[order])
+
+  idx = np.searchsorted(sorted_dists, grid, side="right") - 1
+  cum_area_curve = np.where(
+      idx >= 0, cum_areas_sorted[np.maximum(idx, 0)], 0.0
+  )
+
+  # First derivative (dA / dr, in um^2 / um) and second derivative (d^2A / dr^2, in um^2 / um^2)
+  first_deriv = np.gradient(cum_area_curve, step)
+  second_deriv = np.gradient(first_deriv, step)
+
+  return np.column_stack([grid, cum_area_curve, first_deriv, second_deriv])
+
 # Extract meshes from file
 file_path = "./P3/p3_c01_for_cell_splitter.obj"
 output_path_cb = "./P3/p3_c01_for_cell_splitter_min_distances_cb.csv"
@@ -151,14 +191,48 @@ nucleus_mesh = get_mesh_by_token(meshes, "Nucleus")
 cell_body_mesh = get_mesh_by_token(meshes, "Cell_Body", exclude=("Poisson",))
 poisson_mesh = get_mesh_by_token(meshes, "Cell_Body_Poisson")
 
-print(nucleus_mesh)
-print(cell_body_mesh)
-print(poisson_mesh)
+# Compute per-face minimum distances from each outer shell to the nucleus
+scores_cb = analyze_near_far_area(
+    nucleus_mesh, cell_body_mesh, return_only_scores=True
+)
+scores_poisson = analyze_near_far_area(
+    nucleus_mesh, poisson_mesh, return_only_scores=True
+)
 
-results_cell_body = analyze_near_far_area(nucleus_mesh, cell_body_mesh, return_only_scores=True)
-#print("Nucleus vs. Cell_Body:", {k: v for k, v in results_cell_body.items() if k != "scores"})
-np.savetxt(output_path_cb, results_cell_body, delimiter=",")
+np.savetxt(output_path_cb, scores_cb, delimiter=",")
+np.savetxt(output_path_poisson, scores_poisson, delimiter=",")
 
-results_poisson = analyze_near_far_area(nucleus_mesh, poisson_mesh, return_only_scores=True)
-#print("Nucleus vs. Poisson:  ", {k: v for k, v in results_poisson.items() if k != "scores"})
-np.savetxt(output_path_poisson, results_poisson, delimiter=",")
+# Use a shared upper distance bound so both curves align bin-for-bin
+shared_max_dist = max(
+    float(np.max(scores_cb[np.isfinite(scores_cb)])),
+    float(np.max(scores_poisson[np.isfinite(scores_poisson)])),
+)
+
+curve_cb = compute_cumulative_area_curve(
+    scores_cb,
+    np.asarray(cell_body_mesh.area_faces),
+    step=0.2,
+    max_dist=shared_max_dist,
+)
+curve_poisson = compute_cumulative_area_curve(
+    scores_poisson,
+    np.asarray(poisson_mesh.area_faces),
+    step=0.2,
+    max_dist=shared_max_dist,
+)
+
+header = "distance_um,cumulative_area_um2,first_derivative,second_derivative"
+np.savetxt(
+    "./P3/p3_c01_for_cell_splitter_cum_area_cb.csv",
+    curve_cb,
+    delimiter=",",
+    header=header,
+    comments="",
+)
+np.savetxt(
+    "./P3/p3_c01_for_cell_splitter_cum_area_poisson.csv",
+    curve_poisson,
+    delimiter=",",
+    header=header,
+    comments="",
+)
