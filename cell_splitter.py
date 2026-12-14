@@ -5,7 +5,6 @@ import numpy as np
 from scipy.spatial import cKDTree
 import trimesh
 
-REQUIRED_NAMES = ("Nucleus", "Cell_Body", "Cell_Body_Poisson")
 CUM_AREA_HEADER = (
     "distance_um,cumulative_area_um2,first_derivative,second_derivative"
 )
@@ -14,7 +13,7 @@ logger = logging.getLogger("cell_splitter")
 
 
 class MeshValidationError(Exception):
-    """Raised when an OBJ file is missing required meshes or cannot be loaded."""
+    """Raised when an OBJ file lacks required meshes or cannot be loaded."""
 
 
 def configure_logging(log_file: Path | None = None) -> None:
@@ -46,7 +45,6 @@ def collect_obj_files(input_path: Path) -> list[Path]:
         return [input_path]
 
     if input_path.is_dir():
-        # Match .obj / .OBJ without duplicating case-insensitive matches on Windows
         obj_files = sorted(
             {
                 p.resolve()
@@ -63,7 +61,11 @@ def collect_obj_files(input_path: Path) -> list[Path]:
 
 
 def load_mesh(file_path: Path) -> dict[str, trimesh.Trimesh]:
-    """Loads an OBJ scene split by object and group tags and validates required meshes."""
+    """Loads an OBJ scene split by object and group tags.
+
+    Validates that Nucleus and at least one outer surface (Cell_Body or
+    Cell_Body_Poisson) are present.
+    """
     loaded = trimesh.load(
         str(file_path),
         split_object=True,
@@ -84,13 +86,22 @@ def load_mesh(file_path: Path) -> dict[str, trimesh.Trimesh]:
         clean_name = name.replace("Cell__", "")
         meshes[clean_name] = geom
 
-    missing = [
-        req for req in REQUIRED_NAMES if not any(req in key for key in meshes)
-    ]
-    if missing:
+    has_nucleus = any("nucleus" in k.lower() for k in meshes)
+    has_poisson = any("cell_body_poisson" in k.lower() for k in meshes)
+    has_cb = any(
+        "cell_body" in k.lower() and "poisson" not in k.lower() for k in meshes
+    )
+
+    if not has_nucleus:
         raise MeshValidationError(
-            f"Missing expected mesh name(s) in '{file_path.name}': {missing}. "
+            f"Missing 'Nucleus' mesh in '{file_path.name}'. "
             f"Found keys: {list(meshes.keys())}"
+        )
+
+    if not (has_cb or has_poisson):
+        raise MeshValidationError(
+            f"Missing outer surface in '{file_path.name}': neither 'Cell_Body' nor "
+            f"'Cell_Body_Poisson' was found. Found keys: {list(meshes.keys())}"
         )
 
     return meshes
@@ -100,8 +111,12 @@ def get_mesh_by_token(
     meshes: dict[str, trimesh.Trimesh],
     token: str,
     exclude: tuple[str, ...] = (),
-) -> trimesh.Trimesh:
-    """Retrieves a mesh whose key matches `token` while excluding any `exclude` substrings."""
+    required: bool = True,
+) -> trimesh.Trimesh | None:
+    """Retrieves a mesh matching `token` while excluding `exclude` substrings.
+
+    Returns None if `required=False` and no match exists.
+    """
     token_lower = token.lower()
     exclude_l = tuple(exc.lower() for exc in exclude)
 
@@ -112,10 +127,13 @@ def get_mesh_by_token(
            and not any(exc in key.lower() for exc in exclude_l)
     ]
     if not matches:
-        raise MeshValidationError(
-            f"No key matched token '{token}' with exclusions {exclude}. "
-            f"Available keys: {list(meshes.keys())}"
-        )
+        if required:
+            raise MeshValidationError(
+                f"No key matched token '{token}' with exclusions {exclude}. "
+                f"Available keys: {list(meshes.keys())}"
+            )
+        return None
+
     if len(matches) > 1:
         logger.warning(
             "Multiple keys matched token '%s': %s. Using '%s'.",
@@ -250,60 +268,73 @@ def compute_cumulative_area_curve(
 def process_obj_file(
     file_path: Path, results_dir: Path, step: float = 0.2
 ) -> None:
-    """Runs minimum-distance and cumulative-area analyses for one valid OBJ file."""
+    """Runs minimum-distance and cumulative-area analyses for available outer shells."""
     meshes = load_mesh(file_path)
 
-    nucleus_mesh = get_mesh_by_token(meshes, "Nucleus")
-    cell_body_mesh = get_mesh_by_token(meshes, "Cell_Body", exclude=("Poisson",))
-    poisson_mesh = get_mesh_by_token(meshes, "Cell_Body_Poisson")
-
-    scores_cb = analyze_near_far_area(
-        nucleus_mesh, cell_body_mesh, return_only_scores=True
+    nucleus_mesh = get_mesh_by_token(meshes, "Nucleus", required=True)
+    cell_body_mesh = get_mesh_by_token(
+        meshes, "Cell_Body", exclude=("Poisson",), required=False
     )
-    scores_poisson = analyze_near_far_area(
-        nucleus_mesh, poisson_mesh, return_only_scores=True
+    poisson_mesh = get_mesh_by_token(
+        meshes, "Cell_Body_Poisson", required=False
     )
 
-    stem = file_path.stem
-    out_min_cb = results_dir / f"{stem}_min_distances_cb.csv"
-    out_min_poisson = results_dir / f"{stem}_min_distances_poisson.csv"
-    out_cum_cb = results_dir / f"{stem}_cum_area_cb.csv"
-    out_cum_poisson = results_dir / f"{stem}_cum_area_poisson.csv"
+    # Collect whichever outer surfaces exist in this OBJ
+    outer_targets: dict[str, trimesh.Trimesh] = {}
+    if cell_body_mesh is not None:
+        outer_targets["cb"] = cell_body_mesh
+    if poisson_mesh is not None:
+        outer_targets["poisson"] = poisson_mesh
 
-    np.savetxt(out_min_cb, scores_cb, delimiter=",")
-    np.savetxt(out_min_poisson, scores_poisson, delimiter=",")
+    if not outer_targets:
+        raise MeshValidationError(
+            f"No outer surfaces available to process in '{file_path.name}'."
+        )
 
-    finite_cb = scores_cb[np.isfinite(scores_cb)]
-    finite_poisson = scores_poisson[np.isfinite(scores_poisson)]
-    max_candidates = [
-        float(np.max(arr)) for arr in (finite_cb, finite_poisson) if len(arr) > 0
-    ]
+    # Compute scores for all available outer shells first
+    scores_by_tag: dict[str, np.ndarray] = {}
+    max_candidates: list[float] = []
+
+    for tag, outer_mesh in outer_targets.items():
+        scores = analyze_near_far_area(
+            nucleus_mesh, outer_mesh, return_only_scores=True
+        )
+        scores_by_tag[tag] = scores
+        finite_scores = scores[np.isfinite(scores)]
+        if len(finite_scores) > 0:
+            max_candidates.append(float(np.max(finite_scores)))
+
+    # Shared upper distance bound across whichever surfaces are present
     shared_max_dist = max(max_candidates) if max_candidates else 0.0
+    stem = file_path.stem
 
-    curve_cb = compute_cumulative_area_curve(
-        scores_cb,
-        np.asarray(cell_body_mesh.area_faces),
-        step=step,
-        max_dist=shared_max_dist,
-    )
-    curve_poisson = compute_cumulative_area_curve(
-        scores_poisson,
-        np.asarray(poisson_mesh.area_faces),
-        step=step,
-        max_dist=shared_max_dist,
-    )
+    for tag, outer_mesh in outer_targets.items():
+        scores = scores_by_tag[tag]
+        out_min = results_dir / f"{stem}_min_distances_{tag}.csv"
+        out_cum = results_dir / f"{stem}_cum_area_{tag}.csv"
 
+        np.savetxt(out_min, scores, delimiter=",")
+
+        curve = compute_cumulative_area_curve(
+            scores,
+            np.asarray(outer_mesh.area_faces),
+            step=step,
+            max_dist=shared_max_dist,
+        )
     np.savetxt(
-        out_cum_cb, curve_cb, delimiter=",", header=CUM_AREA_HEADER, comments=""
-    )
-    np.savetxt(
-        out_cum_poisson,
-        curve_poisson,
+        out_cum,
+        curve,
         delimiter=",",
         header=CUM_AREA_HEADER,
         comments="",
     )
-    logger.info("Completed '%s' -> wrote outputs to '%s'", file_path.name, results_dir)
+
+    logger.info(
+        "Completed '%s' (surfaces: %s) -> wrote outputs to '%s'",
+        file_path.name,
+        ", ".join(outer_targets.keys()),
+        results_dir,
+    )
 
 
 def parse_args() -> argparse.Namespace:
